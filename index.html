@@ -323,20 +323,21 @@ function botMove(state) {
 }
 </script>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const GLYPH = { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" };
 const FILL = ["#fbf7ea", "#d63c3c", "#17181c"];
 const EDGE = ["#222222", "#fff1ee", "#f4f4f4"];
-const ID_PREFIX = "threechess-v1-";
+// Both sides connect outward to a public relay, so no router or firewall has to allow a direct link.
+const BROKER = "wss://broker.emqx.io:8084/mqtt";
 
 let mode = null;          // "local" | "host" | "client"
 let state = null, seats = null, started = false;
 let mySeat = null;        // 0..2, or null when spectating / pass-and-play
 let selected = null, targets = [];
-let peer = null, hostConn = null, botTimer = null;
+let link = null, hostConn = null, botTimer = null, joinTimer = null, attempt = 0;
 const conns = new Map();  // host: connection -> seat (or null)
 
 const emptySeat = () => ({ name: null, token: null, kind: "open", online: false });
@@ -498,12 +499,68 @@ function fail(text) { leave(); $("menuMsg").textContent = text; }
 function leave() {
   clearTimeout(botTimer);
   mode = null; state = null; mySeat = null; selected = null; targets = []; started = false;
-  conns.clear();
-  if (peer) { peer.destroy(); peer = null; }
+  conns.clear(); connFor.clear();
+  clearTimeout(joinTimer);
+  attempt++;
+  if (link) { link.close(); link = null; }
   hostConn = null;
   $("menu").hidden = false; $("game").hidden = true; $("roomBox").hidden = true;
   $("promo").close();
   $("hostBtn").disabled = $("joinBtn").disabled = false;
+}
+
+/* ---------- relay ---------- */
+// Messages are encrypted with a key made from the room code, so others on the public relay can't read them.
+async function openRoom(code) {
+  const bytes = t => new TextEncoder().encode(t);
+  const base = await crypto.subtle.importKey("raw", bytes(code), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: bytes("threechess-v2"), iterations: 100000, hash: "SHA-256" }, base, 384));
+  const topic = "threechess/" + Array.from(bits.slice(32), b => b.toString(16).padStart(2, "0")).join("");
+  const key = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
+  return {
+    topic,
+    async seal(obj) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes(JSON.stringify(obj))));
+      const out = new Uint8Array(12 + data.length);
+      out.set(iv); out.set(data, 12);
+      return out;
+    },
+    async open(buf) {
+      const data = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12));
+      return JSON.parse(new TextDecoder().decode(data));
+    }
+  };
+}
+
+// inbox: subtopic we listen on. will: [subtopic, message] the relay sends for us if we drop.
+function connect(room, inbox, will, onUp, onMessage, onDown) {
+  return room.seal(will[1]).then(payload => {
+    const client = mqtt.connect(BROKER, {
+      connectTimeout: 10000, reconnectPeriod: 2000, keepalive: 30,
+      will: { topic: `${room.topic}/${will[0]}`, payload, qos: 1 }
+    });
+    let sending = Promise.resolve(), receiving = Promise.resolve();
+    const send = (to, msg) => {   // chained so messages keep their order
+      sending = sending.then(async () => client.publish(`${room.topic}/${to}`, await room.seal(msg), { qos: 1 })).catch(() => {});
+      return sending;
+    };
+    client.on("connect", () => client.subscribe(inbox.map(t => `${room.topic}/${t}`), { qos: 1 }, err => { if (!err) onUp(); }));
+    client.on("message", (t, buf) => {
+      receiving = receiving.then(async () => onMessage(await room.open(new Uint8Array(buf)))).catch(() => {});
+    });
+    client.on("close", onDown);
+    client.on("error", () => {});
+    return {
+      send,
+      close() {
+        client.removeAllListeners("close");
+        send(will[0], will[1]).then(() => client.end());
+        setTimeout(() => client.end(true), 1500);
+      }
+    };
+  });
 }
 
 /* ---------- modes ---------- */
@@ -517,78 +574,101 @@ function startLocal(bots) {
   showGame(); sync();
 }
 
-function hostGame() {
-  if (!window.Peer) return fail("Online play needs an internet connection (PeerJS didn't load).");
+const offline = () => !window.mqtt || !window.crypto || !crypto.subtle;
+const OFFLINE = "Online play needs an internet connection and a secure (https) page.";
+const randomCode = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), x => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[x % 32]).join("");
+
+async function hostGame() {
+  if (offline()) return fail(OFFLINE);
   leave();
+  const mine = attempt, code = randomCode(6);
   $("hostBtn").disabled = $("joinBtn").disabled = true;
   $("menuMsg").textContent = "Creating room…";
-  const code = Array.from({ length: 6 }, () => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.random() * 32 | 0]).join("");
-  peer = new Peer(ID_PREFIX + code);
-  peer.on("open", () => {
-    if (mode === "host") { peer.on("error", () => {}); return; }
+  joinTimer = setTimeout(() => fail("Couldn't reach the relay server. A firewall or ad blocker may be blocking it."), 15000);
+  const room = await openRoom(code);
+  const opened = await connect(room, ["host"], ["all", { type: "hostGone" }], () => {
+    if (mine !== attempt) return;
+    if (mode === "host") return sync();   // reconnected
+    clearTimeout(joinTimer);
     mode = "host"; state = newGame(); mySeat = 0;
     seats = [{ name: myName(), token, kind: "human", online: true }, emptySeat(), emptySeat()];
     $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
     showGame(); sync();
-  });
-  peer.on("connection", accept);
-  peer.on("disconnected", () => { if (peer && !peer.destroyed) peer.reconnect(); });
-  peer.on("error", e => { if (mode !== "host") fail("Couldn't create a room: " + e.type); });
+  }, envelope => { if (mine === attempt) receive(envelope); }, () => {});
+  if (mine !== attempt) return opened.close();
+  link = opened;
 }
 
-function accept(conn) {
-  conn.on("data", msg => {
-    if (!msg || mode !== "host") return;
-    if (msg.type === "hello") {
-      const tk = String(msg.token || "");
-      let c = seats.findIndex(s => s.token && s.token === tk);
-      if (c < 0 && !started) c = seats.findIndex(s => s.kind === "open");
-      if (c >= 0) seats[c] = { name: String(msg.name || "Player").slice(0, 16), token: tk, kind: "human", online: true };
-      conns.set(conn, c >= 0 ? c : null);
-      sync();
-      return;
-    }
-    const seat = conns.get(conn);
-    if (seat === null || seat === undefined || !started) return;
-    if (msg.type === "move" && state.turn === seat && Number.isInteger(msg.from) && Number.isInteger(msg.to)) {
-      if (applyMove(state, msg.from, msg.to, msg.promo)) sync();
-    } else if (msg.type === "resign" && resign(state, seat)) sync();
-  });
-  conn.on("close", () => {
-    const c = conns.get(conn);
-    conns.delete(conn);
-    if (mode !== "host" || c === null || c === undefined) return;
-    if ([...conns.values()].includes(c)) return;   // already back on a new connection
-    if (!started) seats[c] = emptySeat();
-    else if (seats[c].kind === "human") seats[c].online = false;
+const connFor = new Map();   // client id -> connection
+function receive({ cid, msg } = {}) {
+  if (mode !== "host" || typeof cid !== "string" || !/^[A-Z0-9]{10}$/.test(cid) || !msg) return;
+  if (msg.type === "bye") return drop(cid);
+  let conn = connFor.get(cid);
+  if (msg.type === "hello") {
+    if (!conn) connFor.set(cid, conn = { send: m => link && link.send("c-" + cid, m) });
+    const tk = String(msg.token || "");
+    let c = seats.findIndex(s => s.token && s.token === tk);
+    if (c < 0 && !started) c = seats.findIndex(s => s.kind === "open");
+    if (c >= 0) seats[c] = { name: String(msg.name || "Player").slice(0, 16), token: tk, kind: "human", online: true };
+    conns.set(conn, c >= 0 ? c : null);
     sync();
-  });
+    return;
+  }
+  const seat = conns.get(conn);
+  if (seat === null || seat === undefined || !started) return;
+  if (msg.type === "move" && state.turn === seat && Number.isInteger(msg.from) && Number.isInteger(msg.to)) {
+    if (applyMove(state, msg.from, msg.to, msg.promo)) sync();
+  } else if (msg.type === "resign" && resign(state, seat)) sync();
 }
 
-function joinGame() {
-  if (!window.Peer) return fail("Online play needs an internet connection (PeerJS didn't load).");
+function drop(cid) {
+  const conn = connFor.get(cid);
+  if (!conn) return;
+  const c = conns.get(conn);
+  conns.delete(conn); connFor.delete(cid);
+  if (c === null || c === undefined) return;
+  if ([...conns.values()].includes(c)) return;   // already back on a new connection
+  if (!started) seats[c] = emptySeat();
+  else if (seats[c].kind === "human") seats[c].online = false;
+  sync();
+}
+
+async function joinGame() {
+  if (offline()) return fail(OFFLINE);
   const code = $("joinCode").value.trim().toUpperCase();
   if (code.length !== 6) return void ($("menuMsg").textContent = "Enter the 6-character room code.");
   leave();
+  const mine = attempt, cid = randomCode(10);
   $("hostBtn").disabled = $("joinBtn").disabled = true;
-  $("menuMsg").textContent = "Connecting…";
-  peer = new Peer();
-  peer.on("error", e => fail(e.type === "peer-unavailable" ? "No room with that code." : "Connection problem: " + e.type));
-  peer.on("open", () => {
-    if (hostConn) return;
-    hostConn = peer.connect(ID_PREFIX + code, { reliable: true });
-    hostConn.on("open", () => hostConn.send({ type: "hello", name: myName(), token }));
-    hostConn.on("data", msg => {
-      if (!msg || msg.type !== "state") return;
-      mode = "client";
-      const moved = !state || state.log.length !== msg.state.log.length;
-      state = msg.state; seats = msg.seats; started = msg.started; mySeat = msg.you;
-      if (moved) { selected = null; targets = []; $("promo").close(); }
-      $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
-      showGame(); render();
-    });
-    hostConn.on("close", () => fail("The host left, so the game ended."));
-  });
+  $("menuMsg").textContent = "Connecting to the relay…";
+  let reached = false;
+  joinTimer = setTimeout(() => fail(reached
+    ? "No answer from that room. Check the code, and that the host's game is still open."
+    : "Couldn't reach the relay server. A firewall or ad blocker may be blocking it."), 15000);
+  const room = await openRoom(code);
+  const hello = () => link && link.send("host", { cid, msg: { type: "hello", name: myName(), token } });
+  let up = false;
+  const opened = await connect(room, ["all", "c-" + cid], ["host", { cid, msg: { type: "bye" } }], () => {
+    if (mine !== attempt) return;
+    reached = up = true;
+    if (!state) $("menuMsg").textContent = "Looking for the room…";
+    hello();
+  }, msg => {
+    if (mine !== attempt || !msg) return;
+    if (msg.type === "hostGone") { $("status").textContent = "The host lost connection. Waiting for them to come back…"; return; }
+    if (msg.type !== "state") return;
+    clearTimeout(joinTimer);
+    mode = "client";
+    const moved = !state || state.log.length !== msg.state.log.length;
+    state = msg.state; seats = msg.seats; started = msg.started; mySeat = msg.you;
+    if (moved) { selected = null; targets = []; $("promo").close(); }
+    $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
+    showGame(); render();
+  }, () => { if (mine === attempt && mode === "client") $("status").textContent = "Connection lost. Reconnecting…"; });
+  if (mine !== attempt) return opened.close();
+  link = opened;
+  hostConn = { send: msg => link && link.send("host", { cid, msg }) };
+  if (up) hello();
 }
 
 $("hostBtn").onclick = hostGame;
