@@ -71,6 +71,11 @@
     </div>
     <h3>Moves</h3>
     <ol id="log" reversed></ol>
+    <h3>Premoves and arrows</h3>
+    <div class="muted">
+      While others are thinking, move your pieces to queue premoves (shown in red). They play on your turns if still legal, promoting to a queen. Right-click cancels them.
+      Right-drag draws an arrow and right-click circles a square (Shift green, Ctrl red, Alt blue). Only you see them; left-click clears them.
+    </div>
     <h3>How it differs from chess</h3>
     <div class="muted">
       Turns go White, Red, Black. Lines that cross the middle continue into an opponent's side; a diagonal through the exact centre can go either way.
@@ -337,6 +342,8 @@ let mode = null;          // "local" | "host" | "client"
 let state = null, seats = null, started = false;
 let mySeat = null;        // 0..2, or null when spectating / pass-and-play
 let selected = null, targets = [];
+let premoves = [], sentAt = -1;                     // queued {from, to}; sentAt = log length when we last moved
+const arrows = new Map(), circles = new Map();      // your own drawings; never sent to anyone
 let link = null, hostConn = null, botTimer = null, joinTimer = null, attempt = 0;
 const conns = new Map();  // host: connection -> seat (or null)
 
@@ -375,16 +382,19 @@ function drawBoard() {
   const root = $("board"), view = viewSeat();
   root.replaceChildren();
   const checked = new Set([0,1,2].filter(c => state.alive[c] && inCheck(state, c)).map(c => kingSquare(state.board, c)));
+  const board = shownBoard();
+  const queued = new Set(premoves.flatMap(m => [m.from, m.to]));
   for (let i = 0; i < 96; i++) {
     const s = sectorOf(i), f = fileOf(i), r = rankOf(i), left = f < 4;
     const pts = [[f, r], [f + 1, r], [f + 1, r + 1], [f, r + 1]].map(([x, y]) => point(s, x, y, left, view).join(",")).join(" ");
     let fill = (f + r) % 2 ? "#ecd9b5" : "#a9774f";
     if (state.last && state.last.includes(i)) fill = (f + r) % 2 ? "#d9d98a" : "#a8a24e";
     if (checked.has(i)) fill = "#f08a3c";
+    if (queued.has(i)) fill = (f + r) % 2 ? "#ee8d80" : "#c4574d";
     if (i === selected) fill = "#5fa8d3";
-    svg("polygon", { points: pts, fill, class: "cell" }, root).addEventListener("click", () => clickSquare(i));
+    svg("polygon", { points: pts, fill, class: "cell", "data-sq": i }, root).addEventListener("click", () => clickSquare(i));
   }
-  state.board.forEach((p, i) => {
+  board.forEach((p, i) => {
     if (!p) return;
     const [x, y] = centre(i, view);
     const t = svg("text", { x, y, class: "piece", "font-size": p.t === "P" ? 34 : 42, fill: FILL[p.c], stroke: EDGE[p.c] }, root);
@@ -392,9 +402,21 @@ function drawBoard() {
   });
   for (const i of targets) {
     const [x, y] = centre(i, view);
-    svg("circle", state.board[i]
+    svg("circle", board[i]
       ? { cx: x, cy: y, r: 22, fill: "none", stroke: "#1e7f4f", "stroke-width": 5, class: "mark" }
       : { cx: x, cy: y, r: 9, fill: "#1e7f4f", opacity: .85, class: "mark" }, root);
+  }
+  for (const [i, colour] of circles) {
+    const [x, y] = centre(i, view);
+    svg("circle", { cx: x, cy: y, r: 24, fill: "none", stroke: colour, "stroke-width": 4, opacity: .85, class: "mark" }, root);
+  }
+  for (const [key, colour] of arrows) {
+    const [a, b] = key.split("-").map(i => centre(+i, view));
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]), ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
+    const at = (back, side) => `${b[0] - ux * back - uy * side},${b[1] - uy * back + ux * side}`;
+    const g = svg("g", { opacity: .75, class: "mark" }, root);
+    svg("line", { x1: a[0] + ux * 14, y1: a[1] + uy * 14, x2: b[0] - ux * 18, y2: b[1] - uy * 18, stroke: colour, "stroke-width": 11, "stroke-linecap": "round" }, g);
+    svg("polygon", { points: `${at(-4, 0)} ${at(24, 17)} ${at(24, -17)}`, fill: colour }, g);
   }
 }
 
@@ -404,7 +426,52 @@ function canAct() {
   return mode === "local" ? seats[state.turn].kind === "human" : mySeat === state.turn;
 }
 
+/* ---------- premoves ---------- */
+const canPremove = () => started && !state.over && mySeat !== null && state.alive[mySeat] && !canAct();
+
+// The board as it would look once the queued premoves have happened.
+function shownBoard() {
+  const b = state.board.slice();
+  for (const { from, to } of premoves)
+    if (b[from]) { b[to] = { ...b[from], moved: true }; b[from] = null; }
+  return b;
+}
+
+// Anywhere the piece could ever go from here; legality is checked when your turn comes.
+function premoveTargets(board, i) {
+  const alone = Array(96).fill(null);
+  alone[i] = board[i];
+  const out = new Set([...reach(alone, i, false), ...reach(alone, i, true)]);
+  const p = board[i];
+  if (p.t === "K" && !p.moved && i === sq(p.c, 4, 0)) { out.add(sq(p.c, 6, 0)); out.add(sq(p.c, 2, 0)); }
+  return [...out];
+}
+
+function refreshSelection() {
+  if (selected === null) return;
+  const acting = canAct(), board = acting ? state.board : shownBoard();
+  const colour = acting ? state.turn : canPremove() ? mySeat : null;
+  if (board[selected] && board[selected].c === colour)
+    targets = acting ? legalMoves(state, selected) : premoveTargets(board, selected);
+  else { selected = null; targets = []; }
+}
+
+function runPremove() {
+  if (!state || state.over) premoves = [];
+  if (!premoves.length || !canAct() || state.turn !== mySeat || state.log.length === sentAt) return;
+  const { from, to } = premoves.shift();
+  const p = state.board[from];
+  if (p && p.c === mySeat && legalMoves(state, from).includes(to)) {
+    sentAt = state.log.length;
+    send(from, to, "Q");
+  } else premoves = [];
+  render();
+}
+
+function resetExtras() { premoves = []; sentAt = -1; arrows.clear(); circles.clear(); selected = null; targets = []; }
+
 function render() {
+  refreshSelection();
   drawBoard();
   const box = $("players");
   box.replaceChildren();
@@ -450,17 +517,50 @@ function render() {
 }
 
 function clickSquare(i) {
-  if (!canAct()) return;
+  arrows.clear(); circles.clear();
+  const acting = canAct();
+  if (!acting && !canPremove()) return render();
+  const board = acting ? state.board : shownBoard(), colour = acting ? state.turn : mySeat;
   if (targets.includes(i)) {
     const from = selected;
-    if (isPromotion(state, from, i)) askPromotion(t => send(from, i, t));
-    else send(from, i);
     selected = null; targets = [];
-  } else if (state.board[i] && state.board[i].c === state.turn && i !== selected) {
-    selected = i; targets = legalMoves(state, i);
+    if (!acting) premoves.push({ from, to: i });
+    else {
+      const go = promo => { sentAt = state.log.length; send(from, i, promo); };
+      if (isPromotion(state, from, i)) askPromotion(go);
+      else go();
+    }
+  } else if (board[i] && board[i].c === colour && i !== selected) {
+    selected = i;
+    targets = acting ? legalMoves(state, i) : premoveTargets(board, i);
   } else { selected = null; targets = []; }
   render();
 }
+
+/* ---------- right-click drawing ---------- */
+let drawFrom = null;
+const squareAt = e => {
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  return el && el.dataset && el.dataset.sq !== undefined ? +el.dataset.sq : null;
+};
+$("board").addEventListener("contextmenu", e => e.preventDefault());
+$("board").addEventListener("pointerdown", e => {
+  if (e.button !== 2) return;
+  e.preventDefault();
+  if (premoves.length) { premoves = []; selected = null; targets = []; render(); return; }   // right-click cancels premoves
+  drawFrom = squareAt(e);
+});
+window.addEventListener("pointerup", e => {
+  if (e.button !== 2 || drawFrom === null) return;
+  const to = squareAt(e), from = drawFrom;
+  drawFrom = null;
+  if (to === null || !state) return;
+  const colour = e.shiftKey ? "#3f9e4d" : e.ctrlKey ? "#d9463e" : e.altKey ? "#3b82c4" : "#f0a020";
+  const map = to === from ? circles : arrows, key = to === from ? from : `${from}-${to}`;
+  if (map.get(key) === colour) map.delete(key);
+  else map.set(key, colour);
+  render();
+});
 
 function askPromotion(done) {
   const d = $("promo");
@@ -485,11 +585,12 @@ function sync() {
     for (const [conn, seat] of conns)
       conn.send({ type: "state", state, started, you: seat, seats: seats.map(({ name, kind, online }) => ({ name, kind, online })) });
   render();
+  setTimeout(() => { if (state) runPremove(); }, 120);
   clearTimeout(botTimer);
   if (mode !== "client" && started && !state.over && seats[state.turn].kind === "bot")
     botTimer = setTimeout(() => {
       const m = botMove(state);
-      if (m && applyMove(state, m.from, m.to, "Q")) { selected = null; targets = []; sync(); }
+      if (m && applyMove(state, m.from, m.to, "Q")) sync();
     }, 700);
 }
 
@@ -498,7 +599,7 @@ function fail(text) { leave(); $("menuMsg").textContent = text; }
 
 function leave() {
   clearTimeout(botTimer);
-  mode = null; state = null; mySeat = null; selected = null; targets = []; started = false;
+  mode = null; state = null; mySeat = null; started = false; resetExtras();
   conns.clear(); connFor.clear();
   clearTimeout(joinTimer);
   attempt++;
@@ -661,9 +762,10 @@ async function joinGame() {
     mode = "client";
     const moved = !state || state.log.length !== msg.state.log.length;
     state = msg.state; seats = msg.seats; started = msg.started; mySeat = msg.you;
-    if (moved) { selected = null; targets = []; $("promo").close(); }
+    if (moved) $("promo").close();
+    if (msg.state.log.length === 0) resetExtras();
     $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
-    showGame(); render();
+    showGame(); render(); runPremove();
   }, () => { if (mine === attempt && mode === "client") $("status").textContent = "Connection lost. Reconnecting…"; });
   if (mine !== attempt) return opened.close();
   link = opened;
@@ -676,7 +778,7 @@ $("joinBtn").onclick = joinGame;
 $("localBtn").onclick = () => startLocal(false);
 $("soloBtn").onclick = () => startLocal(true);
 $("startBtn").onclick = () => { started = true; sync(); };
-$("againBtn").onclick = () => { state = newGame(); selected = null; targets = []; sync(); };
+$("againBtn").onclick = () => { state = newGame(); resetExtras(); sync(); };
 $("leaveBtn").onclick = () => { if (!started || state.over || confirm("Leave the game?")) { leave(); $("menuMsg").textContent = ""; } };
 $("resignBtn").onclick = () => {
   if (!confirm("Resign?")) return;
