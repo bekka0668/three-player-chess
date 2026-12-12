@@ -411,13 +411,51 @@ function drawBoard() {
     svg("circle", { cx: x, cy: y, r: 24, fill: "none", stroke: colour, "stroke-width": 4, opacity: .85, class: "mark" }, root);
   }
   for (const [key, colour] of arrows) {
-    const [a, b] = key.split("-").map(i => centre(+i, view));
-    const len = Math.hypot(b[0] - a[0], b[1] - a[1]), ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
+    const [from, to] = key.split("-").map(Number);
+    const pts = arrowRoute(from, to).map(i => centre(i, view));
+    // unit vector of the segment from u to v
+    const unit = (u, v) => { const len = Math.hypot(v[0] - u[0], v[1] - u[1]); return [(v[0] - u[0]) / len, (v[1] - u[1]) / len]; };
+    const [sx, sy] = unit(pts[0], pts[1]), a = pts[0], b = pts[pts.length - 1];
+    const [ux, uy] = unit(pts[pts.length - 2], b);
+    const line = [[a[0] + sx * 14, a[1] + sy * 14], ...pts.slice(1, -1), [b[0] - ux * 18, b[1] - uy * 18]];
     const at = (back, side) => `${b[0] - ux * back - uy * side},${b[1] - uy * back + ux * side}`;
     const g = svg("g", { opacity: .75, class: "mark" }, root);
-    svg("line", { x1: a[0] + ux * 14, y1: a[1] + uy * 14, x2: b[0] - ux * 18, y2: b[1] - uy * 18, stroke: colour, "stroke-width": 11, "stroke-linecap": "round" }, g);
+    svg("polyline", { points: line.join(" "), fill: "none", stroke: colour, "stroke-width": 11, "stroke-linecap": "round", "stroke-linejoin": "round" }, g);
     svg("polygon", { points: `${at(-4, 0)} ${at(24, 17)} ${at(24, -17)}`, fill: colour }, g);
   }
+}
+
+// The squares an arrow passes through: along a rank, file or diagonal as the board bends it,
+// or a knight's L. Anything else is drawn straight.
+function arrowRoute(from, to) {
+  let best = null;
+  const keep = path => { if (!best || path.length < best.length) best = path; };
+  for (const d0 of [...ORTHO, ...DIAG]) {
+    const seen = new Set([from]);
+    const walk = (path, d) => {
+      for (const n of step(path[path.length - 1], d)) {
+        if (seen.has(n.to)) continue;
+        seen.add(n.to);
+        if (n.to === to) keep([...path, to]);
+        else walk([...path, n.to], n.d);
+      }
+    };
+    walk([from], d0);
+  }
+  if (best) return best;
+  for (const a of ORTHO) for (const b of ORTHO) {
+    if (a[0] * b[0] + a[1] * b[1] !== 0) continue;
+    let states = [{ path: [from], flip: 1 }];
+    for (const base of [a, a, b])
+      states = states.flatMap(st => {
+        const at = st.path[st.path.length - 1];
+        return step(at, [base[0] * st.flip, base[1] * st.flip]).map(n =>
+          ({ path: [...st.path, n.to], flip: sectorOf(n.to) !== sectorOf(at) ? -st.flip : st.flip }));
+      });
+    const hit = states.find(st => st.path[3] === to);
+    if (hit) return hit.path;
+  }
+  return [from, to];
 }
 
 /* ---------- UI ---------- */
