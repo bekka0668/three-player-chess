@@ -18,7 +18,13 @@
   .row { display: flex; gap: 8px; }
   .row > input { flex: 1; min-width: 0; }
   #game { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; justify-content: center; align-items: flex-start; }
-  #board { width: min(94vw, 94vh, 860px); height: auto; user-select: none; }
+  #boards { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; max-width: 1060px; }
+  .line { text-align: center; }
+  .line svg { width: min(94vw, 94vh, 860px); height: auto; user-select: none; display: block; }
+  #boards.many .line svg { width: min(94vw, 520px); }
+  .line.preview { position: fixed; left: 8px; bottom: 8px; width: min(90vw, 420px); background: #1d2128; outline: 2px dashed #b084f5; pointer-events: none; }
+  #boards .line.preview svg { width: 100%; }
+  #rifts button { display: block; width: 100%; margin-bottom: 6px; border-color: #b084f5; }
   #side { width: 290px; max-width: 94vw; }
   .player { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; border: 1px solid transparent; }
   .player.turn { border-color: #f2c14e; background: #2d333d; }
@@ -42,6 +48,7 @@
   <h1>Three-Player Chess</h1>
   <div class="muted">White, Red and Black on one six-sided board. Last king standing wins.</div>
   <input id="name" maxlength="16" placeholder="Your name">
+  <label><input type="checkbox" id="five"> Time rift mode <span class="muted">(send pieces into the past, parallel boards)</span></label>
   <h3>Online</h3>
   <button id="hostBtn">Create a room</button>
   <div class="row">
@@ -55,7 +62,7 @@
 </div>
 
 <div id="game" hidden>
-  <svg id="board" viewBox="-410 -365 820 730"></svg>
+  <div id="boards"></div>
   <div id="side">
     <div id="roomBox" hidden>
       <div class="muted">Room code</div>
@@ -63,6 +70,7 @@
     </div>
     <div id="players"></div>
     <div id="status"></div>
+    <div id="rifts"></div>
     <div class="row">
       <button id="startBtn" hidden>Start game</button>
       <button id="resignBtn">Resign</button>
@@ -71,6 +79,13 @@
     </div>
     <h3>Moves</h3>
     <ol id="log" reversed></ol>
+    <div id="riftRules" hidden>
+    <h3>Time rift mode</h3>
+    <div class="muted">
+      Each turn make one move on any one board, or spend a rift (2 per player): pick a piece that isn't your king and send it to the same, empty square one or two of your turns ago.
+      That opens a new timeline (3 at most) while the piece leaves its old board. Lose a king or get checkmated on any board and you are out of all of them. No premoves in this mode.
+    </div>
+    </div>
     <h3>Premoves and arrows</h3>
     <div class="muted">
       While others are thinking, move your pieces to queue premoves (shown in red). They play on your turns if still legal, promoting to a queen. Right-click cancels them.
@@ -108,7 +123,7 @@ function step(i, d) {
   return [...sectors].map(t => ({ to: sq(t, 7 - nf, 3), d: [-df || 0, -dr] }));
 }
 
-function newGame() {
+function newGame(five) {
   const board = Array(96).fill(null);
   const back = ["R","N","B","Q","K","B","N","R"];
   for (let s = 0; s < 3; s++)
@@ -116,7 +131,41 @@ function newGame() {
       board[sq(s, f, 0)] = { c: s, t: back[f], moved: false };
       board[sq(s, f, 1)] = { c: s, t: "P", moved: false };
     }
-  return { board, turn: 0, alive: [true, true, true], over: false, winner: null, last: null, log: [], ep: [] };
+  // board/ep/last belong to the loaded timeline (cur); lines[] stores the others.
+  return { board, turn: 0, alive: [true, true, true], over: false, winner: null, last: null, log: [], ep: [],
+           five: !!five, cur: 0, rifts: [2, 2, 2], lines: [{ past: five ? [{ turn: 0, board: board.slice() }] : [] }] };
+}
+
+const MAX_LINES = 3;
+const lineName = i => "Timeline " + "ABC"[i];
+const boardOf = (state, i) => (i === state.cur ? state.board : state.lines[i].board);
+
+function load(state, i) {
+  if (i === state.cur) return;
+  Object.assign(state.lines[state.cur], { board: state.board, ep: state.ep, last: state.last });
+  const { board, ep, last } = state.lines[i];
+  Object.assign(state, { board, ep, last, cur: i });
+}
+
+// Ways to send the piece on `from` (loaded timeline) back to an earlier turn of its owner.
+function riftOptions(state, from) {
+  const p = state.board[from], out = [];
+  if (!state.five || state.over || !p || p.c !== state.turn || p.t === "K" ||
+      !state.rifts[p.c] || state.lines.length >= MAX_LINES) return out;
+  const left = state.board.slice();
+  left[from] = null;
+  if (inCheck({ board: left, alive: state.alive }, p.c)) return out;
+  state.lines.forEach((line, t) => {
+    const own = line.past.filter(e => e.turn === p.c);      // the newest one is right now
+    for (const back of [1, 2]) {
+      const snap = own[own.length - 1 - back];
+      if (!snap || snap.board[from]) continue;
+      const board = snap.board.map(q => (q && state.alive[q.c] ? q : null));
+      board[from] = { ...p, moved: true };
+      if (!inCheck({ board, alive: state.alive }, p.c)) out.push({ line: t, back, board, snap });
+    }
+  });
+  return out;
 }
 
 // Squares a piece can reach, ignoring king safety (castling excluded).
@@ -198,7 +247,6 @@ function epVictim(state, from, to) {
   const v = state.board[e.pawn];
   return v && v.c === e.c && v.t === "P" && reach(state.board, from, true).has(to) ? e.pawn : null;
 }
-const epExpire = (state, c) => state.ep.forEach(e => { e.left = e.left.filter(x => x !== c); });
 
 function legalMoves(state, i) {
   const p = state.board[i];
@@ -237,29 +285,72 @@ const isPromotion = (state, from, to) =>
 
 function eliminate(state, c, why) {
   state.alive[c] = false;
-  state.board = state.board.map(p => (p && p.c === c ? null : p));
+  const clear = board => board.map(p => (p && p.c === c ? null : p));
+  state.board = clear(state.board);
+  state.lines.forEach((l, i) => { if (i !== state.cur) l.board = clear(l.board); });
   state.log.push(`${COLORS[c]} is out (${why})`);
 }
 
 // Hand the turn to the next player who can move; deal with mates and stalemates on the way.
+// In rift mode, being mated on any one timeline puts you out of all of them.
 function advance(state, from) {
   let c = from, skipped = 0;
+  const home = state.cur;
   for (;;) {
     const left = [0,1,2].filter(x => state.alive[x]);
-    if (left.length === 1) { state.over = true; state.winner = left[0]; return; }
+    if (left.length === 1) { state.over = true; state.winner = left[0]; break; }
     c = (c + 1) % 3;
     if (!state.alive[c]) continue;
-    if (allMoves(state, c).length) { state.turn = c; return; }
-    if (inCheck(state, c)) { eliminate(state, c, "checkmate"); skipped = 0; }
-    else {
+    let movable = false, mated = null;
+    for (let i = 0; i < state.lines.length && mated === null; i++) {
+      load(state, i);
+      if (allMoves(state, c).length) movable = true;
+      else if (inCheck(state, c)) mated = i;
+    }
+    if (mated !== null) {
+      eliminate(state, c, state.five ? `checkmate on ${lineName(mated)}` : "checkmate");
+      skipped = 0;
+    } else if (movable) {
+      state.turn = c;
+      if (state.five)
+        state.lines.forEach((l, i) => { l.past = [...l.past, { turn: c, board: boardOf(state, i).slice() }].slice(-9); });
+      break;
+    } else {
       state.log.push(`${COLORS[c]} is stalemated and skipped`);
-      epExpire(state, c);
-      if (++skipped >= left.length) { state.over = true; state.winner = null; return; }
+      epExpireAll(state, c);
+      if (++skipped >= left.length) { state.over = true; state.winner = null; break; }
     }
   }
+  load(state, home);
 }
 
-function applyMove(state, from, to, promo) {
+function epExpireAll(state, c) {
+  state.lines.forEach((l, i) => {
+    const list = i === state.cur ? state.ep : l.ep || [];
+    list.forEach(e => { e.left = e.left.filter(x => x !== c); });
+  });
+}
+
+function applyRift(state, line, from, target, back) {
+  if (!state.five || !state.lines[line]) return false;
+  load(state, line);
+  const opt = riftOptions(state, from).find(o => o.line === target && o.back === back);
+  if (!opt) return false;
+  const p = state.board[from];
+  epExpireAll(state, p.c);
+  state.board[from] = null;
+  state.last = [from];
+  state.rifts[p.c]--;
+  const past = state.lines[target].past;
+  state.lines.push({ board: opt.board, ep: [], last: [from], past: past.slice(0, past.indexOf(opt.snap) + 1) });
+  state.log.push(`${COLORS[p.c]} sends a ${NAMES[p.t]} from ${lineName(line)} back ${back} turn${back > 1 ? "s" : ""}, opening ${lineName(state.lines.length - 1)}`);
+  advance(state, p.c);
+  return true;
+}
+
+function applyMove(state, from, to, promo, line = state.cur) {
+  if (!state.lines[line]) return false;
+  load(state, line);
   const p = state.board[from];
   if (state.over || !p || p.c !== state.turn || !legalMoves(state, from).includes(to)) return false;
   const promoting = isPromotion(state, from, to);
@@ -272,7 +363,7 @@ function applyMove(state, from, to, promo) {
     state.board[passant] = null;
     text += " en passant";
   }
-  epExpire(state, p.c);
+  epExpireAll(state, p.c);
   state.ep = state.ep.filter(e => e.c !== p.c && e.left.length);
   if (p.t === "P" && sectorOf(from) === p.c && rankOf(from) === 1 && sectorOf(to) === p.c && rankOf(to) === 3)
     state.ep.push({ sq: sq(p.c, fileOf(from), 2), pawn: to, c: p.c, left: [0,1,2].filter(c => c !== p.c) });
@@ -288,7 +379,7 @@ function applyMove(state, from, to, promo) {
     text += `, promotes to ${NAMES[state.board[to].t]}`;
   }
   state.last = [from, to];
-  state.log.push(text);
+  state.log.push(state.five ? `${lineName(state.cur)}: ${text}` : text);
   if (victim && victim.t === "K") eliminate(state, victim.c, "king captured");
   advance(state, p.c);
   return true;
@@ -299,6 +390,7 @@ function resign(state, c) {
   const wasTurn = state.turn === c;
   eliminate(state, c, "resigned");
   state.last = null;
+  state.lines.forEach(l => { l.last = null; });
   const left = [0,1,2].filter(x => state.alive[x]);
   if (left.length === 1) { state.over = true; state.winner = left[0]; }
   else if (wasTurn) advance(state, c);
@@ -309,6 +401,10 @@ function resign(state, c) {
 function botMove(state) {
   const value = { P: 1, N: 3, B: 3, R: 5, Q: 9, K: 100 };
   let best = null, bestScore = -Infinity;
+  const home = state.cur;
+  for (let line = 0; line < state.lines.length; line++) {
+  load(state, line);
+  const checked = inCheck(state, state.turn);
   for (const m of allMoves(state, state.turn)) {
     const p = state.board[m.from], taken = epVictim(state, m.from, m.to), v = state.board[taken ?? m.to];
     const b = state.board.slice();
@@ -322,8 +418,11 @@ function botMove(state) {
     if (p.t === "K") score -= 0.5;
     for (let c = 0; c < 3; c++)
       if (c !== p.c && state.alive[c] && inCheck(after, c)) score += 0.4;
-    if (score > bestScore) { bestScore = score; best = m; }
+    if (checked) score += 6;          // answer a check before moving elsewhere
+    if (score > bestScore) { bestScore = score; best = { ...m, line }; }
   }
+  }
+  load(state, home);
   return best;
 }
 </script>
@@ -342,7 +441,7 @@ let mode = null;          // "local" | "host" | "client"
 let state = null, seats = null, started = false;
 let mySeat = null;        // 0..2, or null when spectating / pass-and-play
 let selected = null, targets = [];
-let premoves = [], sentAt = -1;                     // queued {from, to}; sentAt = log length when we last moved
+let selLine = 0, premoves = [], sentAt = -1;                     // queued {from, to}; sentAt = log length when we last moved
 const arrows = new Map(), circles = new Map();      // your own drawings; never sent to anyone
 let link = null, hostConn = null, botTimer = null, joinTimer = null, attempt = 0;
 const conns = new Map();  // host: connection -> seat (or null)
@@ -378,9 +477,8 @@ function svg(tag, attrs, parent) {
 
 const viewSeat = () => mySeat !== null ? mySeat : mode === "local" && seats.every(s => s.kind === "human") ? state.turn : 0;
 
-function drawBoard() {
-  const root = $("board"), view = viewSeat();
-  root.replaceChildren();
+function drawBoard(root, line) {
+  const view = viewSeat(), here = line === selLine;
   const checked = new Set([0,1,2].filter(c => state.alive[c] && inCheck(state, c)).map(c => kingSquare(state.board, c)));
   const board = shownBoard();
   const queued = new Set(premoves.flatMap(m => [m.from, m.to]));
@@ -391,8 +489,8 @@ function drawBoard() {
     if (state.last && state.last.includes(i)) fill = (f + r) % 2 ? "#d9d98a" : "#a8a24e";
     if (checked.has(i)) fill = "#f08a3c";
     if (queued.has(i)) fill = (f + r) % 2 ? "#ee8d80" : "#c4574d";
-    if (i === selected) fill = "#5fa8d3";
-    svg("polygon", { points: pts, fill, class: "cell", "data-sq": i }, root).addEventListener("click", () => clickSquare(i));
+    if (i === selected && here) fill = "#5fa8d3";
+    svg("polygon", { points: pts, fill, class: "cell", "data-sq": i, "data-line": line }, root).addEventListener("click", () => clickSquare(i, line));
   }
   board.forEach((p, i) => {
     if (!p) return;
@@ -400,27 +498,31 @@ function drawBoard() {
     const t = svg("text", { x, y, class: "piece", "font-size": p.t === "P" ? 34 : 42, fill: FILL[p.c], stroke: EDGE[p.c] }, root);
     t.textContent = GLYPH[p.t] + "︎";
   });
-  for (const i of targets) {
+  for (const i of here ? targets : []) {
     const [x, y] = centre(i, view);
     svg("circle", board[i]
       ? { cx: x, cy: y, r: 22, fill: "none", stroke: "#1e7f4f", "stroke-width": 5, class: "mark" }
       : { cx: x, cy: y, r: 9, fill: "#1e7f4f", opacity: .85, class: "mark" }, root);
   }
-  for (const [i, colour] of circles) {
+  for (const [id, colour] of circles) {
+    const [l, i] = id.split(":").map(Number);
+    if (l !== line) continue;
     const [x, y] = centre(i, view);
     svg("circle", { cx: x, cy: y, r: 24, fill: "none", stroke: colour, "stroke-width": 4, opacity: .85, class: "mark" }, root);
   }
   for (const [key, colour] of arrows) {
-    const [from, to] = key.split("-").map(Number);
+    const [l, pair] = key.split(":");
+    if (+l !== line) continue;
+    const [from, to] = pair.split("-").map(Number);
     const pts = arrowRoute(from, to).map(i => centre(i, view));
     // unit vector of the segment from u to v
     const unit = (u, v) => { const len = Math.hypot(v[0] - u[0], v[1] - u[1]); return [(v[0] - u[0]) / len, (v[1] - u[1]) / len]; };
     const [sx, sy] = unit(pts[0], pts[1]), a = pts[0], b = pts[pts.length - 1];
     const [ux, uy] = unit(pts[pts.length - 2], b);
-    const line = [[a[0] + sx * 14, a[1] + sy * 14], ...pts.slice(1, -1), [b[0] - ux * 18, b[1] - uy * 18]];
+    const shaft = [[a[0] + sx * 14, a[1] + sy * 14], ...pts.slice(1, -1), [b[0] - ux * 18, b[1] - uy * 18]];
     const at = (back, side) => `${b[0] - ux * back - uy * side},${b[1] - uy * back + ux * side}`;
     const g = svg("g", { opacity: .75, class: "mark" }, root);
-    svg("polyline", { points: line.join(" "), fill: "none", stroke: colour, "stroke-width": 11, "stroke-linecap": "round", "stroke-linejoin": "round" }, g);
+    svg("polyline", { points: shaft.join(" "), fill: "none", stroke: colour, "stroke-width": 11, "stroke-linecap": "round", "stroke-linejoin": "round" }, g);
     svg("polygon", { points: `${at(-4, 0)} ${at(24, 17)} ${at(24, -17)}`, fill: colour }, g);
   }
 }
@@ -458,6 +560,68 @@ function arrowRoute(from, to) {
   return [from, to];
 }
 
+function boardBox(label, preview) {
+  const box = document.createElement("div");
+  box.className = "line" + (preview ? " preview" : "");
+  if (label) box.append(label);
+  const root = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  root.setAttribute("viewBox", "-410 -365 820 730");
+  box.append(root);
+  $("boards").append(box);
+  return root;
+}
+
+function drawBoards() {
+  const home = state.cur;
+  $("boards").replaceChildren();
+  $("boards").classList.toggle("many", state.lines.length > 1);
+  state.lines.forEach((_, i) => {
+    load(state, i);
+    drawBoard(boardBox(state.five ? lineName(i) : ""), i);
+  });
+  load(state, home);
+}
+
+// Show the past board a rift button would create.
+function previewRift(opt) {
+  const saved = { board: state.board, last: state.last, sel: selLine };
+  state.board = opt.board; state.last = null; selLine = -1;
+  const root = boardBox(`Preview: ${lineName(opt.line)}, ${opt.back} turn(s) ago`, true);
+  drawBoard(root, -1);
+  state.board = saved.board; state.last = saved.last; selLine = saved.sel;
+}
+
+function drawRiftButtons() {
+  const box = $("rifts");
+  box.replaceChildren();
+  $("riftRules").hidden = !state.five;
+  if (!state.five || selected === null || !canAct()) return;
+  load(state, selLine);
+  const from = selected, line = selLine;
+  const options = riftOptions(state, from);
+  if (!options.length) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.textContent = "No rift for this piece now: its square must have been empty one or two of your turns ago.";
+    box.append(hint);
+  }
+  for (const opt of options) {
+    const b = document.createElement("button");
+    b.textContent = `Rift to ${lineName(opt.line)}, ${opt.back} turn${opt.back > 1 ? "s" : ""} ago`;
+    b.onmouseenter = () => previewRift(opt);
+    b.onmouseleave = () => { const el = document.querySelector(".line.preview"); if (el) el.remove(); };
+    b.onclick = () => sendRift(line, from, opt.line, opt.back);
+    box.append(b);
+  }
+}
+
+function sendRift(line, from, target, back) {
+  selected = null; targets = [];
+  sentAt = state.log.length;
+  if (mode === "client") { hostConn.send({ type: "rift", line, from, target, back }); render(); }
+  else if (applyRift(state, line, from, target, back)) sync();
+}
+
 /* ---------- UI ---------- */
 function canAct() {
   if (!started || state.over || seats[state.turn].kind === "bot") return false;
@@ -465,7 +629,7 @@ function canAct() {
 }
 
 /* ---------- premoves ---------- */
-const canPremove = () => started && !state.over && mySeat !== null && state.alive[mySeat] && !canAct();
+const canPremove = () => started && !state.over && !state.five && mySeat !== null && state.alive[mySeat] && !canAct();
 
 // The board as it would look once the queued premoves have happened.
 function shownBoard() {
@@ -486,7 +650,8 @@ function premoveTargets(board, i) {
 }
 
 function refreshSelection() {
-  if (selected === null) return;
+  if (selected === null || !state.lines[selLine]) return;
+  load(state, selLine);
   const acting = canAct(), board = acting ? state.board : shownBoard();
   const colour = acting ? state.turn : canPremove() ? mySeat : null;
   if (board[selected] && board[selected].c === colour)
@@ -506,11 +671,12 @@ function runPremove() {
   render();
 }
 
-function resetExtras() { premoves = []; sentAt = -1; arrows.clear(); circles.clear(); selected = null; targets = []; }
+function resetExtras() { selLine = 0; premoves = []; sentAt = -1; arrows.clear(); circles.clear(); selected = null; targets = []; }
 
 function render() {
   refreshSelection();
-  drawBoard();
+  drawBoards();
+  drawRiftButtons();
   const box = $("players");
   box.replaceChildren();
   seats.forEach((seat, c) => {
@@ -519,7 +685,7 @@ function render() {
     const dot = document.createElement("span");
     dot.className = "dot"; dot.style.background = FILL[c];
     const label = document.createElement("span");
-    label.textContent = `${COLORS[c]}: ${seat.name || "waiting…"}${c === mySeat ? " (you)" : ""}`;
+    label.textContent = `${COLORS[c]}: ${seat.name || "waiting…"}${c === mySeat ? " (you)" : ""}${state.five ? ` · ${state.rifts[c]} rifts` : ""}`;
     row.append(dot, label);
     const tag = document.createElement("span");
     tag.className = "tag";
@@ -540,7 +706,10 @@ function render() {
   else if (state.over) msg = state.winner === null ? "Draw." : `${COLORS[state.winner]} (${seats[state.winner].name}) wins!`;
   else {
     msg = canAct() ? `Your move (${COLORS[state.turn]})` : `${COLORS[state.turn]} is thinking…`;
-    if (inCheck(state, state.turn)) msg += " — check!";
+    const home = state.cur;
+    const checks = state.lines.map((_, i) => i).filter(i => { load(state, i); return inCheck(state, state.turn); });
+    load(state, home);
+    if (checks.length) msg += state.five ? ` — check on ${checks.map(lineName).join(" and ")}!` : " — check!";
     if (mySeat === null && mode === "client") msg += " (you are spectating)";
   }
   $("status").textContent = msg;
@@ -554,8 +723,11 @@ function render() {
   }));
 }
 
-function clickSquare(i) {
+function clickSquare(i, line = 0) {
   arrows.clear(); circles.clear();
+  if (line < 0) return;
+  if (line !== selLine) { selected = null; targets = []; selLine = line; }
+  load(state, line);
   const acting = canAct();
   if (!acting && !canPremove()) return render();
   const board = acting ? state.board : shownBoard(), colour = acting ? state.turn : mySeat;
@@ -564,7 +736,7 @@ function clickSquare(i) {
     selected = null; targets = [];
     if (!acting) premoves.push({ from, to: i });
     else {
-      const go = promo => { sentAt = state.log.length; send(from, i, promo); };
+      const go = promo => { sentAt = state.log.length; load(state, line); send(from, i, promo); };
       if (isPromotion(state, from, i)) askPromotion(go);
       else go();
     }
@@ -579,10 +751,10 @@ function clickSquare(i) {
 let drawFrom = null;
 const squareAt = e => {
   const el = document.elementFromPoint(e.clientX, e.clientY);
-  return el && el.dataset && el.dataset.sq !== undefined ? +el.dataset.sq : null;
+  return el && el.dataset && el.dataset.sq !== undefined ? { sq: +el.dataset.sq, line: +el.dataset.line } : null;
 };
-$("board").addEventListener("contextmenu", e => e.preventDefault());
-$("board").addEventListener("pointerdown", e => {
+$("boards").addEventListener("contextmenu", e => e.preventDefault());
+$("boards").addEventListener("pointerdown", e => {
   if (e.button !== 2) return;
   e.preventDefault();
   if (premoves.length) { premoves = []; selected = null; targets = []; render(); return; }   // right-click cancels premoves
@@ -594,7 +766,9 @@ window.addEventListener("pointerup", e => {
   drawFrom = null;
   if (to === null || !state) return;
   const colour = e.shiftKey ? "#3f9e4d" : e.ctrlKey ? "#d9463e" : e.altKey ? "#3b82c4" : "#f0a020";
-  const map = to === from ? circles : arrows, key = to === from ? from : `${from}-${to}`;
+  if (to.line !== from.line) return;
+  const same = to.sq === from.sq;
+  const map = same ? circles : arrows, key = `${from.line}:${same ? from.sq : `${from.sq}-${to.sq}`}`;
   if (map.get(key) === colour) map.delete(key);
   else map.set(key, colour);
   render();
@@ -613,7 +787,7 @@ function askPromotion(done) {
 }
 
 function send(from, to, promo) {
-  if (mode === "client") hostConn.send({ type: "move", from, to, promo });
+  if (mode === "client") hostConn.send({ type: "move", from, to, promo, line: state.cur });
   else if (applyMove(state, from, to, promo)) sync();
 }
 
@@ -628,7 +802,7 @@ function sync() {
   if (mode !== "client" && started && !state.over && seats[state.turn].kind === "bot")
     botTimer = setTimeout(() => {
       const m = botMove(state);
-      if (m && applyMove(state, m.from, m.to, "Q")) sync();
+      if (m && applyMove(state, m.from, m.to, "Q", m.line)) sync();
     }, 700);
 }
 
@@ -705,7 +879,7 @@ function connect(room, inbox, will, onUp, onMessage, onDown) {
 /* ---------- modes ---------- */
 function startLocal(bots) {
   leave();
-  mode = "local"; state = newGame(); started = true;
+  mode = "local"; state = newGame($("five").checked); started = true;
   seats = COLORS.map((c, i) => bots && i > 0
     ? { name: "Bot", kind: "bot", online: true }
     : { name: bots ? myName() : c, kind: "human", online: true });
@@ -729,7 +903,7 @@ async function hostGame() {
     if (mine !== attempt) return;
     if (mode === "host") return sync();   // reconnected
     clearTimeout(joinTimer);
-    mode = "host"; state = newGame(); mySeat = 0;
+    mode = "host"; state = newGame($("five").checked); mySeat = 0;
     seats = [{ name: myName(), token, kind: "human", online: true }, emptySeat(), emptySeat()];
     $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
     showGame(); sync();
@@ -756,7 +930,9 @@ function receive({ cid, msg } = {}) {
   const seat = conns.get(conn);
   if (seat === null || seat === undefined || !started) return;
   if (msg.type === "move" && state.turn === seat && Number.isInteger(msg.from) && Number.isInteger(msg.to)) {
-    if (applyMove(state, msg.from, msg.to, msg.promo)) sync();
+    if (applyMove(state, msg.from, msg.to, msg.promo, Number.isInteger(msg.line) ? msg.line : 0)) sync();
+  } else if (msg.type === "rift" && state.turn === seat && [msg.line, msg.from, msg.target, msg.back].every(Number.isInteger)) {
+    if (applyRift(state, msg.line, msg.from, msg.target, msg.back)) sync();
   } else if (msg.type === "resign" && resign(state, seat)) sync();
 }
 
@@ -816,7 +992,7 @@ $("joinBtn").onclick = joinGame;
 $("localBtn").onclick = () => startLocal(false);
 $("soloBtn").onclick = () => startLocal(true);
 $("startBtn").onclick = () => { started = true; sync(); };
-$("againBtn").onclick = () => { state = newGame(); resetExtras(); sync(); };
+$("againBtn").onclick = () => { state = newGame(state.five); resetExtras(); sync(); };
 $("leaveBtn").onclick = () => { if (!started || state.over || confirm("Leave the game?")) { leave(); $("menuMsg").textContent = ""; } };
 $("resignBtn").onclick = () => {
   if (!confirm("Resign?")) return;
