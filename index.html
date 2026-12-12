@@ -38,6 +38,8 @@
   .cell { stroke: #3b2f23; stroke-width: .8; cursor: pointer; }
   .piece { font-family: "Segoe UI Symbol", "Noto Sans Symbols2", "DejaVu Sans", serif; text-anchor: middle; dominant-baseline: central; pointer-events: none; paint-order: stroke; stroke-width: 3px; stroke-linejoin: round; }
   .mark { pointer-events: none; }
+  #cheats { border: 1px dashed #5c6577; border-radius: 6px; padding: 0 8px 8px; margin: 8px 0; }
+  #cheatButtons button { margin: 6px 6px 0 0; }
   dialog { background: #2d333d; color: inherit; border: 1px solid #4a5260; border-radius: 10px; }
   dialog button { font-size: 30px; margin: 4px; }
 </style>
@@ -71,6 +73,20 @@
     <div id="players"></div>
     <div id="status"></div>
     <div id="rifts"></div>
+    <div id="cheats" hidden>
+      <h3>Cheats</h3>
+      <div class="row">
+        <select id="cheatTool">
+          <option value="">Play normally</option>
+          <option value="move">Teleport a piece</option>
+          <option value="delete">Delete a piece</option>
+          <option value="mine">Steal a piece</option>
+          <option value="add">Add a piece</option>
+        </select>
+        <select id="cheatPiece"><option value="Q">Queen</option><option value="R">Rook</option><option value="B">Bishop</option><option value="N">Knight</option><option value="P">Pawn</option></select>
+      </div>
+      <div id="cheatButtons"></div>
+    </div>
     <div class="row">
       <button id="startBtn" hidden>Start game</button>
       <button id="resignBtn">Resign</button>
@@ -489,6 +505,7 @@ function drawBoard(root, line) {
     if (state.last && state.last.includes(i)) fill = (f + r) % 2 ? "#d9d98a" : "#a8a24e";
     if (checked.has(i)) fill = "#f08a3c";
     if (queued.has(i)) fill = (f + r) % 2 ? "#ee8d80" : "#c4574d";
+    if (cheatFrom && cheatFrom.sq === i && cheatFrom.line === line) fill = "#b084f5";
     if (i === selected && here) fill = "#5fa8d3";
     svg("polygon", { points: pts, fill, class: "cell", "data-sq": i, "data-line": line }, root).addEventListener("click", () => clickSquare(i, line));
   }
@@ -671,12 +688,90 @@ function runPremove() {
   render();
 }
 
-function resetExtras() { selLine = 0; premoves = []; sentAt = -1; arrows.clear(); circles.clear(); selected = null; targets = []; }
+function resetExtras() { selLine = 0; history = []; cheatFrom = null; premoves = []; sentAt = -1; arrows.clear(); circles.clear(); selected = null; targets = []; }
+
+/* ---------- cheats (host or same-computer only) ---------- */
+let cheatsOpen = false, cheatFrom = null, typed = "", history = [];
+const isBoss = () => mode === "host" || mode === "local";
+const cheating = () => cheatsOpen && isBoss() && started && $("cheatTool").value !== "";
+const cheatSeat = () => (mode === "host" ? 0 : mySeat !== null ? mySeat : state.turn);
+
+// After an edit, move the turn on if whoever is up can no longer move.
+function settle() {
+  premoves = []; selected = null; targets = [];
+  const home = state.cur;
+  const stuck = !state.over && !state.lines.some((_, i) => { load(state, i); return allMoves(state, state.turn).length; });
+  load(state, home);
+  if (stuck) advance(state, (state.turn + 2) % 3);
+  sync();
+}
+
+function cheatClick(i, line) {
+  const tool = $("cheatTool").value, piece = state.board[i], me = cheatSeat();
+  if (tool === "move") {
+    if (cheatFrom && cheatFrom.line === line && cheatFrom.sq !== i) {
+      if (piece && piece.t === "K") return;
+      state.board[i] = { ...state.board[cheatFrom.sq], moved: true };
+      state.board[cheatFrom.sq] = null;
+      cheatFrom = null;
+      return settle();
+    }
+    cheatFrom = piece && !(cheatFrom && cheatFrom.sq === i && cheatFrom.line === line) ? { sq: i, line } : null;
+    return render();
+  }
+  if (piece && piece.t === "K") return;               // kings can't be deleted, stolen or replaced
+  if (tool === "delete" && piece) state.board[i] = null;
+  else if (tool === "mine" && piece && piece.c !== me && state.alive[me]) state.board[i] = { ...piece, c: me };
+  else if (tool === "add" && state.alive[me]) state.board[i] = { c: me, t: $("cheatPiece").value, moved: true };
+  else return;
+  settle();
+}
+
+function undo() {
+  const now = history.pop();
+  while (history.length) {
+    const old = JSON.parse(history[history.length - 1]);
+    if (mode === "local" && mySeat === null || old.turn === cheatSeat()) { state = old; break; }
+    history.pop();
+  }
+  if (!history.length) history.push(now);
+  cheatFrom = null; premoves = []; selected = null; targets = []; sentAt = -1;
+  sync();
+}
+
+function drawCheats() {
+  $("cheats").hidden = !(cheatsOpen && isBoss() && started);
+  if ($("cheats").hidden) return;
+  const me = cheatSeat(), buttons = [];
+  const add = (text, run, off) => {
+    const b = document.createElement("button");
+    b.textContent = text; b.onclick = run; b.disabled = !!off;
+    buttons.push(b);
+  };
+  add("Undo to my turn", undo, history.length < 2);
+  add("Take the turn now", () => { state.turn = me; settle(); }, state.over || !state.alive[me] || state.turn === me);
+  for (const c of [0,1,2])
+    if (c !== me) add(`Knock out ${COLORS[c]}`, () => { if (resign(state, c)) settle(); }, state.over || !state.alive[c]);
+  if (state.five) add("+1 rift", () => { state.rifts[me]++; sync(); });
+  $("cheatButtons").replaceChildren(...buttons);
+}
+
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input, select, textarea") || e.key.length !== 1) return;
+  typed = (typed + e.key.toLowerCase()).slice(-5);
+  if (typed !== "cheat" || !isBoss() || !state) return;
+  typed = "";
+  cheatsOpen = !cheatsOpen;
+  cheatFrom = null; $("cheatTool").value = "";
+  render();
+});
+$("cheatTool").onchange = () => { cheatFrom = null; selected = null; targets = []; render(); };
 
 function render() {
   refreshSelection();
   drawBoards();
   drawRiftButtons();
+  drawCheats();
   const box = $("players");
   box.replaceChildren();
   seats.forEach((seat, c) => {
@@ -728,6 +823,7 @@ function clickSquare(i, line = 0) {
   if (line < 0) return;
   if (line !== selLine) { selected = null; targets = []; selLine = line; }
   load(state, line);
+  if (cheating()) return cheatClick(i, line);
   const acting = canAct();
   if (!acting && !canPremove()) return render();
   const board = acting ? state.board : shownBoard(), colour = acting ? state.turn : mySeat;
@@ -793,6 +889,8 @@ function send(from, to, promo) {
 
 // Host / local: redraw, broadcast, and let a bot move if it is its turn.
 function sync() {
+  const snap = JSON.stringify(state);
+  if (history[history.length - 1] !== snap) history = [...history, snap].slice(-40);
   if (mode === "host")
     for (const [conn, seat] of conns)
       conn.send({ type: "state", state, started, you: seat, seats: seats.map(({ name, kind, online }) => ({ name, kind, online })) });
@@ -810,6 +908,7 @@ function showGame() { $("menu").hidden = true; $("game").hidden = false; }
 function fail(text) { leave(); $("menuMsg").textContent = text; }
 
 function leave() {
+  cheatsOpen = false; $("cheatTool").value = "";
   clearTimeout(botTimer);
   mode = null; state = null; mySeat = null; started = false; resetExtras();
   conns.clear(); connFor.clear();
