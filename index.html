@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three-Player Chess</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #1d2128; color: #e8e6e1; font: 15px system-ui, sans-serif; }
+  [hidden] { display: none !important; }
+  button, input, select { font: inherit; border-radius: 6px; border: 1px solid #4a5260; background: #2d333d; color: inherit; padding: 8px 12px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { background: #3a4250; }
+  button:disabled { opacity: .45; cursor: default; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  h3 { margin: 16px 0 6px; font-size: 13px; text-transform: uppercase; color: #9aa3b2; }
+  #menu { max-width: 420px; margin: 6vh auto; padding: 24px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; }
+  .row > input { flex: 1; min-width: 0; }
+  #game { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; justify-content: center; align-items: flex-start; }
+  #board { width: min(94vw, 94vh, 860px); height: auto; user-select: none; }
+  #side { width: 290px; max-width: 94vw; }
+  .player { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; border: 1px solid transparent; }
+  .player.turn { border-color: #f2c14e; background: #2d333d; }
+  .player.out { opacity: .4; text-decoration: line-through; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid #aaa; flex: none; }
+  .tag { margin-left: auto; font-size: 12px; color: #9aa3b2; white-space: nowrap; }
+  #status { font-weight: 600; margin: 10px 0; min-height: 2.6em; }
+  #log { max-height: 220px; overflow-y: auto; font-size: 13px; color: #c3c8d1; margin: 0; padding-left: 20px; }
+  #code { font: 700 22px monospace; letter-spacing: 3px; }
+  .muted { color: #9aa3b2; font-size: 13px; }
+  .cell { stroke: #3b2f23; stroke-width: .8; cursor: pointer; }
+  .piece { font-family: "Segoe UI Symbol", "Noto Sans Symbols2", "DejaVu Sans", serif; text-anchor: middle; dominant-baseline: central; pointer-events: none; paint-order: stroke; stroke-width: 3px; stroke-linejoin: round; }
+  .mark { pointer-events: none; }
+  dialog { background: #2d333d; color: inherit; border: 1px solid #4a5260; border-radius: 10px; }
+  dialog button { font-size: 30px; margin: 4px; }
+</style>
+</head>
+<body>
+
+<div id="menu">
+  <h1>Three-Player Chess</h1>
+  <div class="muted">White, Red and Black on one six-sided board. Last king standing wins.</div>
+  <input id="name" maxlength="16" placeholder="Your name">
+  <h3>Online</h3>
+  <button id="hostBtn">Create a room</button>
+  <div class="row">
+    <input id="joinCode" maxlength="6" placeholder="Room code">
+    <button id="joinBtn">Join</button>
+  </div>
+  <h3>Same computer</h3>
+  <button id="localBtn">Pass and play</button>
+  <button id="soloBtn">Play against 2 bots</button>
+  <div id="menuMsg" class="muted"></div>
+</div>
+
+<div id="game" hidden>
+  <svg id="board" viewBox="-410 -365 820 730"></svg>
+  <div id="side">
+    <div id="roomBox" hidden>
+      <div class="muted">Room code</div>
+      <span id="code"></span> <button id="copyBtn">Copy</button>
+    </div>
+    <div id="players"></div>
+    <div id="status"></div>
+    <div class="row">
+      <button id="startBtn" hidden>Start game</button>
+      <button id="resignBtn">Resign</button>
+      <button id="againBtn" hidden>New game</button>
+      <button id="leaveBtn">Leave</button>
+    </div>
+    <h3>Moves</h3>
+    <ol id="log" reversed></ol>
+    <h3>How it differs from chess</h3>
+    <div class="muted">
+      Turns go White, Red, Black. Lines that cross the middle continue into an opponent's side; a diagonal through the exact centre can go either way.
+      You may not leave your own king attacked. A player who is checkmated (on their turn) or loses their king is out and their pieces vanish.
+      A stalemated player is skipped. Pawns promote on an opponent's back row. After a two-square pawn move, each opponent may capture it en passant on their next turn only.
+    </div>
+  </div>
+</div>
+
+<dialog id="promo"></dialog>
+
+<script id="engine">
+"use strict";
+// A square is sector*32 + rank*8 + file. Sector = whose half; rank 0 = that player's back row.
+const COLORS = ["White", "Red", "Black"];
+const NAMES = { K: "King", Q: "Queen", R: "Rook", B: "Bishop", N: "Knight", P: "Pawn" };
+const ORTHO = [[1,0],[-1,0],[0,1],[0,-1]];
+const DIAG = [[1,1],[1,-1],[-1,1],[-1,-1]];
+const sq = (s, f, r) => s * 32 + r * 8 + f;
+const sectorOf = i => i >> 5, rankOf = i => (i >> 3) & 3, fileOf = i => i & 7;
+
+// One step from a square. Returns [{to, d}] (0, 1 or 2 results); d is the direction as seen on the new half.
+function step(i, d) {
+  const s = sectorOf(i), f = fileOf(i), r = rankOf(i), [df, dr] = d;
+  const nf = f + df, nr = r + dr;
+  if (nf < 0 || nf > 7 || nr < 0) return [];
+  if (nr <= 3) return [{ to: sq(s, nf, nr), d }];
+  const across = file => (s + (file < 4 ? 1 : 2)) % 3;
+  const sectors = new Set([across(f), across(nf)]);
+  return [...sectors].map(t => ({ to: sq(t, 7 - nf, 3), d: [-df || 0, -dr] }));
+}
+
+function newGame() {
+  const board = Array(96).fill(null);
+  const back = ["R","N","B","Q","K","B","N","R"];
+  for (let s = 0; s < 3; s++)
+    for (let f = 0; f < 8; f++) {
+      board[sq(s, f, 0)] = { c: s, t: back[f], moved: false };
+      board[sq(s, f, 1)] = { c: s, t: "P", moved: false };
+    }
+  return { board, turn: 0, alive: [true, true, true], over: false, winner: null, last: null, log: [], ep: [] };
+}
+
+// Squares a piece can reach, ignoring king safety (castling excluded).
+function reach(board, i, attacksOnly) {
+  const p = board[i], out = new Set();
+  const free = to => !board[to];
+  const add = to => { if (!board[to] || board[to].c !== p.c) out.add(to); };
+
+  const slide = (dirs) => {
+    for (const d0 of dirs) {
+      const seen = new Set();
+      const walk = (at, d) => {
+        for (const n of step(at, d)) {
+          if (seen.has(n.to)) continue;
+          seen.add(n.to);
+          add(n.to);
+          if (free(n.to)) walk(n.to, n.d);
+        }
+      };
+      walk(i, d0);
+    }
+  };
+
+  if (p.t === "R") slide(ORTHO);
+  else if (p.t === "B") slide(DIAG);
+  else if (p.t === "Q") slide([...ORTHO, ...DIAG]);
+  else if (p.t === "K") [...ORTHO, ...DIAG].forEach(d => step(i, d).forEach(n => add(n.to)));
+  else if (p.t === "N") {
+    for (const a of ORTHO) for (const b of ORTHO) {
+      if (a[0] * b[0] + a[1] * b[1] !== 0) continue;
+      // two along a then one along b, and one along b then two along a
+      for (const path of [[0,0,1], [1,0,0]]) {
+        let states = [{ at: i, flip: 1 }];
+        for (const which of path) {
+          const base = which ? b : a, next = [];
+          for (const st of states)
+            for (const n of step(st.at, [base[0] * st.flip, base[1] * st.flip])) {
+              const crossed = sectorOf(n.to) !== sectorOf(st.at);
+              next.push({ at: n.to, flip: crossed ? -st.flip : st.flip });
+            }
+          states = next;
+        }
+        states.forEach(st => { if (st.at !== i) add(st.at); });
+      }
+    }
+  } else {
+    // Pawns move toward the middle at home, and away from it once across.
+    const fwd = sectorOf(i) === p.c ? 1 : -1;
+    for (const df of [-1, 1])
+      for (const n of step(i, [df, fwd]))
+        if (attacksOnly || (board[n.to] && board[n.to].c !== p.c)) out.add(n.to);
+    if (!attacksOnly)
+      for (const n of step(i, [0, fwd]))
+        if (free(n.to)) {
+          out.add(n.to);
+          if (sectorOf(i) === p.c && rankOf(i) === 1)
+            for (const m of step(n.to, n.d)) if (free(m.to)) out.add(m.to);
+        }
+  }
+  return out;
+}
+
+function attacked(state, target, color) {
+  const b = state.board;
+  for (let i = 0; i < 96; i++)
+    if (b[i] && b[i].c !== color && state.alive[b[i].c] && reach(b, i, true).has(target)) return true;
+  return false;
+}
+const kingSquare = (board, c) => board.findIndex(p => p && p.c === c && p.t === "K");
+const inCheck = (state, c) => { const k = kingSquare(state.board, c); return k >= 0 && attacked(state, k, c); };
+
+// En passant: the square of the pawn that would be captured by moving from -> to, or null.
+// state.ep holds recent double moves; "left" lists the opponents who have not had a turn since.
+function epVictim(state, from, to) {
+  const p = state.board[from];
+  if (!p || p.t !== "P" || state.board[to]) return null;
+  const e = state.ep.find(e => e.sq === to && e.left.includes(p.c));
+  if (!e) return null;
+  const v = state.board[e.pawn];
+  return v && v.c === e.c && v.t === "P" && reach(state.board, from, true).has(to) ? e.pawn : null;
+}
+const epExpire = (state, c) => state.ep.forEach(e => { e.left = e.left.filter(x => x !== c); });
+
+function legalMoves(state, i) {
+  const p = state.board[i];
+  if (!p) return [];
+  const safe = to => {
+    const b = state.board.slice();
+    const taken = epVictim(state, i, to);
+    b[to] = p; b[i] = null;
+    if (taken !== null) b[taken] = null;
+    return !inCheck({ board: b, alive: state.alive }, p.c);
+  };
+  const targets = reach(state.board, i, false);
+  state.ep.forEach(e => { if (epVictim(state, i, e.sq) !== null) targets.add(e.sq); });
+  const moves = [...targets].filter(safe);
+  // Castling
+  if (p.t === "K" && !p.moved && i === sq(p.c, 4, 0) && !inCheck(state, p.c)) {
+    for (const [rookFile, between, path] of [[7, [5,6], [5,6]], [0, [1,2,3], [3,2]]]) {
+      const rook = state.board[sq(p.c, rookFile, 0)];
+      if (rook && rook.c === p.c && rook.t === "R" && !rook.moved &&
+          between.every(f => !state.board[sq(p.c, f, 0)]) &&
+          path.every(f => safe(sq(p.c, f, 0))))
+        moves.push(sq(p.c, path[1], 0));
+    }
+  }
+  return moves;
+}
+
+const allMoves = (state, c) => {
+  const out = [];
+  state.board.forEach((p, from) => { if (p && p.c === c) legalMoves(state, from).forEach(to => out.push({ from, to })); });
+  return out;
+};
+
+const isPromotion = (state, from, to) =>
+  state.board[from].t === "P" && sectorOf(to) !== state.board[from].c && rankOf(to) === 0;
+
+function eliminate(state, c, why) {
+  state.alive[c] = false;
+  state.board = state.board.map(p => (p && p.c === c ? null : p));
+  state.log.push(`${COLORS[c]} is out (${why})`);
+}
+
+// Hand the turn to the next player who can move; deal with mates and stalemates on the way.
+function advance(state, from) {
+  let c = from, skipped = 0;
+  for (;;) {
+    const left = [0,1,2].filter(x => state.alive[x]);
+    if (left.length === 1) { state.over = true; state.winner = left[0]; return; }
+    c = (c + 1) % 3;
+    if (!state.alive[c]) continue;
+    if (allMoves(state, c).length) { state.turn = c; return; }
+    if (inCheck(state, c)) { eliminate(state, c, "checkmate"); skipped = 0; }
+    else {
+      state.log.push(`${COLORS[c]} is stalemated and skipped`);
+      epExpire(state, c);
+      if (++skipped >= left.length) { state.over = true; state.winner = null; return; }
+    }
+  }
+}
+
+function applyMove(state, from, to, promo) {
+  const p = state.board[from];
+  if (state.over || !p || p.c !== state.turn || !legalMoves(state, from).includes(to)) return false;
+  const promoting = isPromotion(state, from, to);
+  const passant = epVictim(state, from, to);
+  const victim = state.board[passant ?? to];
+  let text = `${COLORS[p.c]} ${NAMES[p.t]}${victim ? ` takes ${COLORS[victim.c]} ${NAMES[victim.t]}` : " moves"}`;
+  state.board[to] = { c: p.c, t: p.t, moved: true };
+  state.board[from] = null;
+  if (passant !== null) {
+    state.board[passant] = null;
+    text += " en passant";
+  }
+  epExpire(state, p.c);
+  state.ep = state.ep.filter(e => e.c !== p.c && e.left.length);
+  if (p.t === "P" && sectorOf(from) === p.c && rankOf(from) === 1 && sectorOf(to) === p.c && rankOf(to) === 3)
+    state.ep.push({ sq: sq(p.c, fileOf(from), 2), pawn: to, c: p.c, left: [0,1,2].filter(c => c !== p.c) });
+  if (p.t === "K" && !p.moved && rankOf(to) === 0 && sectorOf(to) === p.c && Math.abs(fileOf(to) - 4) === 2) {
+    const short = fileOf(to) === 6;
+    const rf = sq(p.c, short ? 7 : 0, 0), rt = sq(p.c, short ? 5 : 3, 0);
+    state.board[rt] = { ...state.board[rf], moved: true };
+    state.board[rf] = null;
+    text = `${COLORS[p.c]} castles`;
+  }
+  if (promoting) {
+    state.board[to].t = ["Q","R","B","N"].includes(promo) ? promo : "Q";
+    text += `, promotes to ${NAMES[state.board[to].t]}`;
+  }
+  state.last = [from, to];
+  state.log.push(text);
+  if (victim && victim.t === "K") eliminate(state, victim.c, "king captured");
+  advance(state, p.c);
+  return true;
+}
+
+function resign(state, c) {
+  if (state.over || !state.alive[c]) return false;
+  const wasTurn = state.turn === c;
+  eliminate(state, c, "resigned");
+  state.last = null;
+  const left = [0,1,2].filter(x => state.alive[x]);
+  if (left.length === 1) { state.over = true; state.winner = left[0]; }
+  else if (wasTurn) advance(state, c);
+  return true;
+}
+
+// A simple bot: grabs material, avoids hanging pieces, otherwise wanders forward.
+function botMove(state) {
+  const value = { P: 1, N: 3, B: 3, R: 5, Q: 9, K: 100 };
+  let best = null, bestScore = -Infinity;
+  for (const m of allMoves(state, state.turn)) {
+    const p = state.board[m.from], taken = epVictim(state, m.from, m.to), v = state.board[taken ?? m.to];
+    const b = state.board.slice();
+    b[m.to] = p; b[m.from] = null;
+    if (taken !== null) b[taken] = null;
+    const after = { board: b, alive: state.alive };
+    let score = Math.random() * 0.6 + (v ? value[v.t] : 0);
+    if (attacked(after, m.to, p.c)) score -= value[p.t] * 0.9;
+    if (attacked(state, m.from, p.c)) score += value[p.t] * 0.5;
+    if (p.t === "P") score += 0.25;
+    if (p.t === "K") score -= 0.5;
+    for (let c = 0; c < 3; c++)
+      if (c !== p.c && state.alive[c] && inCheck(after, c)) score += 0.4;
+    if (score > bestScore) { bestScore = score; best = m; }
+  }
+  return best;
+}
+</script>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const GLYPH = { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" };
+const FILL = ["#fbf7ea", "#d63c3c", "#17181c"];
+const EDGE = ["#222222", "#fff1ee", "#f4f4f4"];
+const ID_PREFIX = "threechess-v1-";
+
+let mode = null;          // "local" | "host" | "client"
+let state = null, seats = null, started = false;
+let mySeat = null;        // 0..2, or null when spectating / pass-and-play
+let selected = null, targets = [];
+let peer = null, hostConn = null, botTimer = null;
+const conns = new Map();  // host: connection -> seat (or null)
+
+const emptySeat = () => ({ name: null, token: null, kind: "open", online: false });
+const token = sessionStorage.chessToken || (sessionStorage.chessToken = Math.random().toString(36).slice(2) + Date.now().toString(36));
+const myName = () => $("name").value.trim().slice(0, 16) || "Player";
+
+/* ---------- geometry ---------- */
+const R = 400;
+const polar = deg => [R * Math.cos(deg * Math.PI / 180), R * Math.sin(deg * Math.PI / 180)];
+const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+// Point on a half-board; x in 0..8 (files), y in 0..4 (ranks). view = seat drawn at the bottom.
+function point(s, x, y, leftHalf, view) {
+  const a = 120 + 120 * (s - view), b = a - 60;
+  const A = polar(a), B = polar(b), M = mid(A, B), O = [0, 0];
+  const q = leftHalf
+    ? [A, M, O, mid(polar(a + 60), A)]
+    : [M, B, mid(B, polar(b - 60)), O];
+  const u = (leftHalf ? x : x - 4) / 4, v = y / 4;
+  return lerp(lerp(q[0], q[1], u), lerp(q[3], q[2], u), v);
+}
+const centre = (i, view) => point(sectorOf(i), fileOf(i) + .5, rankOf(i) + .5, fileOf(i) < 4, view);
+
+function svg(tag, attrs, parent) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  parent.appendChild(el);
+  return el;
+}
+
+const viewSeat = () => mySeat !== null ? mySeat : mode === "local" && seats.every(s => s.kind === "human") ? state.turn : 0;
+
+function drawBoard() {
+  const root = $("board"), view = viewSeat();
+  root.replaceChildren();
+  const checked = new Set([0,1,2].filter(c => state.alive[c] && inCheck(state, c)).map(c => kingSquare(state.board, c)));
+  for (let i = 0; i < 96; i++) {
+    const s = sectorOf(i), f = fileOf(i), r = rankOf(i), left = f < 4;
+    const pts = [[f, r], [f + 1, r], [f + 1, r + 1], [f, r + 1]].map(([x, y]) => point(s, x, y, left, view).join(",")).join(" ");
+    let fill = (f + r) % 2 ? "#ecd9b5" : "#a9774f";
+    if (state.last && state.last.includes(i)) fill = (f + r) % 2 ? "#d9d98a" : "#a8a24e";
+    if (checked.has(i)) fill = "#f08a3c";
+    if (i === selected) fill = "#5fa8d3";
+    svg("polygon", { points: pts, fill, class: "cell" }, root).addEventListener("click", () => clickSquare(i));
+  }
+  state.board.forEach((p, i) => {
+    if (!p) return;
+    const [x, y] = centre(i, view);
+    const t = svg("text", { x, y, class: "piece", "font-size": p.t === "P" ? 34 : 42, fill: FILL[p.c], stroke: EDGE[p.c] }, root);
+    t.textContent = GLYPH[p.t] + "︎";
+  });
+  for (const i of targets) {
+    const [x, y] = centre(i, view);
+    svg("circle", state.board[i]
+      ? { cx: x, cy: y, r: 22, fill: "none", stroke: "#1e7f4f", "stroke-width": 5, class: "mark" }
+      : { cx: x, cy: y, r: 9, fill: "#1e7f4f", opacity: .85, class: "mark" }, root);
+  }
+}
+
+/* ---------- UI ---------- */
+function canAct() {
+  if (!started || state.over || seats[state.turn].kind === "bot") return false;
+  return mode === "local" ? seats[state.turn].kind === "human" : mySeat === state.turn;
+}
+
+function render() {
+  drawBoard();
+  const box = $("players");
+  box.replaceChildren();
+  seats.forEach((seat, c) => {
+    const row = document.createElement("div");
+    row.className = "player" + (started && !state.over && state.turn === c ? " turn" : "") + (state.alive[c] ? "" : " out");
+    const dot = document.createElement("span");
+    dot.className = "dot"; dot.style.background = FILL[c];
+    const label = document.createElement("span");
+    label.textContent = `${COLORS[c]}: ${seat.name || "waiting…"}${c === mySeat ? " (you)" : ""}`;
+    row.append(dot, label);
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = seat.kind === "human" && !seat.online ? "disconnected" : "";
+    row.append(tag);
+    const stalled = seat.kind === "open" || (seat.kind === "human" && !seat.online);
+    if (mode === "host" && stalled && state.alive[c]) {
+      const b = document.createElement("button");
+      b.textContent = "Add bot";
+      b.onclick = () => { seats[c] = { name: "Bot", token: null, kind: "bot", online: true }; sync(); };
+      tag.append(b);
+    }
+    box.append(row);
+  });
+
+  let msg;
+  if (!started) msg = mode === "host" ? "Share the room code. Start once all three seats are filled." : "Waiting for the host to start…";
+  else if (state.over) msg = state.winner === null ? "Draw." : `${COLORS[state.winner]} (${seats[state.winner].name}) wins!`;
+  else {
+    msg = canAct() ? `Your move (${COLORS[state.turn]})` : `${COLORS[state.turn]} is thinking…`;
+    if (inCheck(state, state.turn)) msg += " — check!";
+    if (mySeat === null && mode === "client") msg += " (you are spectating)";
+  }
+  $("status").textContent = msg;
+  $("startBtn").hidden = !(mode === "host" && !started);
+  $("startBtn").disabled = seats.some(s => s.kind === "open");
+  $("againBtn").hidden = !(state.over && mode !== "client");
+  const resigner = mode === "local" ? state.turn : mySeat;
+  $("resignBtn").disabled = !started || state.over || resigner === null || !state.alive[resigner] || (mode === "local" && !canAct());
+  $("log").replaceChildren(...state.log.slice().reverse().map(line => {
+    const li = document.createElement("li"); li.textContent = line; return li;
+  }));
+}
+
+function clickSquare(i) {
+  if (!canAct()) return;
+  if (targets.includes(i)) {
+    const from = selected;
+    if (isPromotion(state, from, i)) askPromotion(t => send(from, i, t));
+    else send(from, i);
+    selected = null; targets = [];
+  } else if (state.board[i] && state.board[i].c === state.turn && i !== selected) {
+    selected = i; targets = legalMoves(state, i);
+  } else { selected = null; targets = []; }
+  render();
+}
+
+function askPromotion(done) {
+  const d = $("promo");
+  d.replaceChildren(...["Q","R","B","N"].map(t => {
+    const b = document.createElement("button");
+    b.textContent = GLYPH[t] + "︎";
+    b.title = NAMES[t];
+    b.onclick = () => { d.close(); done(t); };
+    return b;
+  }));
+  d.showModal();
+}
+
+function send(from, to, promo) {
+  if (mode === "client") hostConn.send({ type: "move", from, to, promo });
+  else if (applyMove(state, from, to, promo)) sync();
+}
+
+// Host / local: redraw, broadcast, and let a bot move if it is its turn.
+function sync() {
+  if (mode === "host")
+    for (const [conn, seat] of conns)
+      conn.send({ type: "state", state, started, you: seat, seats: seats.map(({ name, kind, online }) => ({ name, kind, online })) });
+  render();
+  clearTimeout(botTimer);
+  if (mode !== "client" && started && !state.over && seats[state.turn].kind === "bot")
+    botTimer = setTimeout(() => {
+      const m = botMove(state);
+      if (m && applyMove(state, m.from, m.to, "Q")) { selected = null; targets = []; sync(); }
+    }, 700);
+}
+
+function showGame() { $("menu").hidden = true; $("game").hidden = false; }
+function fail(text) { leave(); $("menuMsg").textContent = text; }
+
+function leave() {
+  clearTimeout(botTimer);
+  mode = null; state = null; mySeat = null; selected = null; targets = []; started = false;
+  conns.clear();
+  if (peer) { peer.destroy(); peer = null; }
+  hostConn = null;
+  $("menu").hidden = false; $("game").hidden = true; $("roomBox").hidden = true;
+  $("promo").close();
+  $("hostBtn").disabled = $("joinBtn").disabled = false;
+}
+
+/* ---------- modes ---------- */
+function startLocal(bots) {
+  leave();
+  mode = "local"; state = newGame(); started = true;
+  seats = COLORS.map((c, i) => bots && i > 0
+    ? { name: "Bot", kind: "bot", online: true }
+    : { name: bots ? myName() : c, kind: "human", online: true });
+  mySeat = bots ? 0 : null;
+  showGame(); sync();
+}
+
+function hostGame() {
+  if (!window.Peer) return fail("Online play needs an internet connection (PeerJS didn't load).");
+  leave();
+  $("hostBtn").disabled = $("joinBtn").disabled = true;
+  $("menuMsg").textContent = "Creating room…";
+  const code = Array.from({ length: 6 }, () => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.random() * 32 | 0]).join("");
+  peer = new Peer(ID_PREFIX + code);
+  peer.on("open", () => {
+    if (mode === "host") { peer.on("error", () => {}); return; }
+    mode = "host"; state = newGame(); mySeat = 0;
+    seats = [{ name: myName(), token, kind: "human", online: true }, emptySeat(), emptySeat()];
+    $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
+    showGame(); sync();
+  });
+  peer.on("connection", accept);
+  peer.on("disconnected", () => { if (peer && !peer.destroyed) peer.reconnect(); });
+  peer.on("error", e => { if (mode !== "host") fail("Couldn't create a room: " + e.type); });
+}
+
+function accept(conn) {
+  conn.on("data", msg => {
+    if (!msg || mode !== "host") return;
+    if (msg.type === "hello") {
+      const tk = String(msg.token || "");
+      let c = seats.findIndex(s => s.token && s.token === tk);
+      if (c < 0 && !started) c = seats.findIndex(s => s.kind === "open");
+      if (c >= 0) seats[c] = { name: String(msg.name || "Player").slice(0, 16), token: tk, kind: "human", online: true };
+      conns.set(conn, c >= 0 ? c : null);
+      sync();
+      return;
+    }
+    const seat = conns.get(conn);
+    if (seat === null || seat === undefined || !started) return;
+    if (msg.type === "move" && state.turn === seat && Number.isInteger(msg.from) && Number.isInteger(msg.to)) {
+      if (applyMove(state, msg.from, msg.to, msg.promo)) sync();
+    } else if (msg.type === "resign" && resign(state, seat)) sync();
+  });
+  conn.on("close", () => {
+    const c = conns.get(conn);
+    conns.delete(conn);
+    if (mode !== "host" || c === null || c === undefined) return;
+    if ([...conns.values()].includes(c)) return;   // already back on a new connection
+    if (!started) seats[c] = emptySeat();
+    else if (seats[c].kind === "human") seats[c].online = false;
+    sync();
+  });
+}
+
+function joinGame() {
+  if (!window.Peer) return fail("Online play needs an internet connection (PeerJS didn't load).");
+  const code = $("joinCode").value.trim().toUpperCase();
+  if (code.length !== 6) return void ($("menuMsg").textContent = "Enter the 6-character room code.");
+  leave();
+  $("hostBtn").disabled = $("joinBtn").disabled = true;
+  $("menuMsg").textContent = "Connecting…";
+  peer = new Peer();
+  peer.on("error", e => fail(e.type === "peer-unavailable" ? "No room with that code." : "Connection problem: " + e.type));
+  peer.on("open", () => {
+    if (hostConn) return;
+    hostConn = peer.connect(ID_PREFIX + code, { reliable: true });
+    hostConn.on("open", () => hostConn.send({ type: "hello", name: myName(), token }));
+    hostConn.on("data", msg => {
+      if (!msg || msg.type !== "state") return;
+      mode = "client";
+      const moved = !state || state.log.length !== msg.state.log.length;
+      state = msg.state; seats = msg.seats; started = msg.started; mySeat = msg.you;
+      if (moved) { selected = null; targets = []; $("promo").close(); }
+      $("code").textContent = code; $("roomBox").hidden = false; $("menuMsg").textContent = "";
+      showGame(); render();
+    });
+    hostConn.on("close", () => fail("The host left, so the game ended."));
+  });
+}
+
+$("hostBtn").onclick = hostGame;
+$("joinBtn").onclick = joinGame;
+$("localBtn").onclick = () => startLocal(false);
+$("soloBtn").onclick = () => startLocal(true);
+$("startBtn").onclick = () => { started = true; sync(); };
+$("againBtn").onclick = () => { state = newGame(); selected = null; targets = []; sync(); };
+$("leaveBtn").onclick = () => { if (!started || state.over || confirm("Leave the game?")) { leave(); $("menuMsg").textContent = ""; } };
+$("resignBtn").onclick = () => {
+  if (!confirm("Resign?")) return;
+  selected = null; targets = [];
+  if (mode === "client") hostConn.send({ type: "resign" });
+  else if (resign(state, mode === "local" ? state.turn : mySeat)) sync();
+};
+$("copyBtn").onclick = () => navigator.clipboard && navigator.clipboard.writeText($("code").textContent);
+$("joinCode").value = new URLSearchParams(location.search).get("room") || "";
+</script>
+</body>
+</html>
